@@ -1,0 +1,32 @@
+[project]
+name = "omega"
+version = "0.1.0"
+description = "Project OMEGA: Autonomous Cloud Control Plane (PHOENIX, ORACLE, MORPHEUS, CHRONOS)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+    "kubernetes>=31.0.0",
+    "httpx>=0.27.0",
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "simpy>=4.1.1",
+    "deap>=1.4.1",
+    "psycopg2-binary>=2.9.9",
+    "boto3>=1.35.0",
+    "pyyaml>=6.0.2",
+    "pydantic>=2.9.0",
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["omega"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["omega/tests"]
