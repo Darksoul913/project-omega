@@ -186,34 +186,60 @@ class OracleSimulator:
         if not nodes:
             return self.simulate(target_rps=surge_rps, failed_nodes=[])
 
+        all_pods = state.get("pods", [])
+        total_pods_cluster = max(1, sum(len(n.get("pods", [])) for n in nodes))
+        compute_dep = state.get("deployments", {}).get("compute-worker", {})
+        cpu_limit_m = max(100, int(compute_dep.get("cpu_limit_m", 500)))
+
         node_scores: list[dict[str, Any]] = []
         for n in nodes:
-            cpu = float(n.get("cpu_pct", 20.0))
-            mem = float(n.get("mem_pct", 25.0))
-            pod_cnt = len(n.get("pods", []))
+            base_cpu = float(n.get("cpu_pct", 20.0))
+            base_mem = float(n.get("mem_pct", 25.0))
+            pod_names = n.get("pods", [])
+            pod_cnt = len(pod_names)
             is_cordoned = not n.get("schedulable", True) or n.get("status") == "Cordoned"
+
+            # Project node load under `surge_rps` proportional to its workload pod share
+            workload_pods = sum(
+                1 for p in pod_names if "compute" in str(p) or "ledger" in str(p)
+            )
+            traffic_share = (workload_pods + 0.35 * pod_cnt) / max(1.0, total_pods_cluster)
+            node_rps = surge_rps * traffic_share
+            node_cap_rps = max(1200.0, max(1, workload_pods) * (cpu_limit_m / 500.0) * 2400.0)
+            load_ratio = node_rps / node_cap_rps
+
+            proj_cpu = min(99.0, base_cpu + load_ratio * 24.0)
+            proj_mem = min(97.0, base_mem + load_ratio * 11.0)
+            proj_latency_ms = min(
+                1800.0,
+                22.0 + pod_cnt * 6.0 + (load_ratio ** 1.4) * 95.0,
+            )
+            proj_err = min(
+                0.75,
+                (0.08 if is_cordoned else 0.002) + max(0.0, load_ratio - 0.85) * 0.14,
+            )
+
             if predictor is not None:
                 pred = predictor.predict_risk(
-                    cpu_pct=cpu,
-                    mem_pct=mem,
-                    latency_ms=35.0 + pod_cnt * 12.0,
-                    error_rate=0.05 if is_cordoned else 0.005,
+                    cpu_pct=proj_cpu,
+                    mem_pct=proj_mem,
+                    latency_ms=proj_latency_ms,
+                    error_rate=proj_err,
                     unhealthy_nodes=1 if is_cordoned else 0,
                 )
                 score = float(pred.get("risk_pct", 0.0))
                 top_factor = str(pred.get("top_factor", "CPU Saturation"))
             else:
-                score = round(min(99.0, cpu * 0.65 + mem * 0.25 + pod_cnt * 3.5), 1)
+                score = round(min(99.0, proj_cpu * 0.65 + proj_mem * 0.25 + pod_cnt * 3.5), 1)
                 top_factor = "CPU Saturation"
 
-            # Tie-breaker favors nodes carrying more pods & higher CPU
-            composite = score + pod_cnt * 1.5 + cpu * 0.1
+            composite = score + workload_pods * 1.8 + pod_cnt * 0.8 + proj_cpu * 0.1
             node_scores.append(
                 {
                     "node": n["name"],
                     "risk_pct": round(score, 1),
-                    "cpu_pct": round(cpu, 1),
-                    "mem_pct": round(mem, 1),
+                    "cpu_pct": round(proj_cpu, 1),
+                    "mem_pct": round(proj_mem, 1),
                     "pod_count": pod_cnt,
                     "status": n.get("status", "Ready"),
                     "top_factor": top_factor,
@@ -225,8 +251,8 @@ class OracleSimulator:
         target = node_scores[0]
         predicted_node = target["node"]
         reason = (
-            f"Highest live pressure ({target['cpu_pct']}% CPU, {target['mem_pct']}% RAM, "
-            f"{target['pod_count']} pods · {target['top_factor']})"
+            f"Projected @ {surge_rps:,} RPS: {target['cpu_pct']}% CPU, {target['mem_pct']}% RAM, "
+            f"{target['pod_count']} pods · {target['top_factor']}"
         )
 
         # Clean internal sort key before returning
