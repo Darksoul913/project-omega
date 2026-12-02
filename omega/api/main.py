@@ -77,13 +77,14 @@ class OmegaRuntime:
             getattr(self.healer, "recovery_count", snapshot.get("recovery_actions", 0))
         )
         snapshot["recovery_history"] = list(getattr(self.healer, "history", []))
-        if "ledger_checksum" not in snapshot or not snapshot["ledger_checksum"]:
-            try:
-                ledger = self.chronos.get_ledger_state()
-                snapshot["ledger_checksum"] = ledger.get("checksum", "")
-                snapshot["ledger_row_count"] = ledger.get("row_count", 0)
-            except Exception:
-                pass
+        try:
+            ledger = self.chronos.get_ledger_state()
+            snapshot["ledger_checksum"] = ledger.get("checksum", snapshot.get("ledger_checksum", ""))
+            snapshot["ledger_row_count"] = ledger.get("row_count", snapshot.get("ledger_row_count", 0))
+            snapshot["ledger_corrupted"] = bool(ledger.get("corrupted", snapshot.get("ledger_corrupted", False)))
+            snapshot["ledger_backend"] = ledger.get("backend", snapshot.get("ledger_backend", "memory"))
+        except Exception:
+            pass
         return snapshot
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
@@ -99,10 +100,25 @@ class OmegaRuntime:
         for ws in disconnected:
             self.ws_clients.discard(ws)
 
+    def _probe_live_workloads(self) -> None:
+        """Send lightweight real probes through omega-gateway so Prometheus/Grafana stream live data."""
+        if not getattr(self.k8s, "is_live", False):
+            return
+        try:
+            import httpx
+
+            gw = self.k8s._settings.GATEWAY_URL
+            with httpx.Client(trust_env=False, timeout=1.0) as client:
+                client.post(f"{gw}/compute", json={"iterations": 2500})
+                client.get(f"{gw}/ledger/records")
+        except Exception:
+            pass
+
     async def _telemetry_loop(self) -> None:
-        """Poll telemetry every 2 seconds, run autonomous healing, and broadcast."""
+        """Poll telemetry every 2 seconds, probe live workloads, run autonomous healing, and broadcast."""
         while True:
             try:
+                await asyncio.to_thread(self._probe_live_workloads)
                 snapshot = await asyncio.to_thread(self.get_enriched_snapshot)
                 if getattr(self.healer, "enabled", False):
                     action = await asyncio.to_thread(self.healer.evaluate_and_heal, snapshot)
@@ -255,6 +271,7 @@ async def ws_telemetry(websocket: WebSocket) -> None:
 @app.post("/api/phoenix/chaos/kill-node")
 async def phoenix_kill_node(req: KillNodeRequest) -> dict[str, Any]:
     rt = _get_runtime()
+    rt.healer.defer_auto_heal(12.0)
     result = await asyncio.to_thread(rt.chaos.kill_node, req.node_name)
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
@@ -264,6 +281,7 @@ async def phoenix_kill_node(req: KillNodeRequest) -> dict[str, Any]:
 @app.post("/api/phoenix/chaos/crash-pod")
 async def phoenix_crash_pod(req: CrashPodRequest) -> dict[str, Any]:
     rt = _get_runtime()
+    rt.healer.defer_auto_heal(12.0)
     result = await asyncio.to_thread(rt.chaos.crash_pod, req.service)
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
@@ -273,6 +291,7 @@ async def phoenix_crash_pod(req: CrashPodRequest) -> dict[str, Any]:
 @app.post("/api/phoenix/chaos/cpu-spike")
 async def phoenix_cpu_spike(req: CpuSpikeRequest) -> dict[str, Any]:
     rt = _get_runtime()
+    rt.healer.defer_auto_heal(12.0)
     result = await asyncio.to_thread(rt.chaos.inject_cpu_spike, req.service, req.duration_s)
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
@@ -282,6 +301,8 @@ async def phoenix_cpu_spike(req: CpuSpikeRequest) -> dict[str, Any]:
 @app.post("/api/phoenix/chaos/corrupt")
 async def phoenix_corrupt() -> dict[str, Any]:
     rt = _get_runtime()
+    # Give 60s so user can inspect Corrupted Ledger in CHRONOS & run Time-Travel Restore
+    rt.healer.defer_auto_heal(60.0)
     result = await asyncio.to_thread(rt.chaos.corrupt_system)
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
@@ -291,6 +312,7 @@ async def phoenix_corrupt() -> dict[str, Any]:
 @app.post("/api/phoenix/chaos/reset")
 async def phoenix_reset() -> dict[str, Any]:
     rt = _get_runtime()
+    rt.healer.clear_grace()
     result = await asyncio.to_thread(rt.chaos.recover_all_nodes)
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
@@ -300,16 +322,55 @@ async def phoenix_reset() -> dict[str, Any]:
 @app.post("/api/phoenix/heal")
 async def phoenix_heal() -> dict[str, Any]:
     rt = _get_runtime()
+    rt.healer.clear_grace()
     result = await asyncio.to_thread(rt.healer.execute_recovery, "manual")
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
     await rt.broadcast({"type": "telemetry", "data": snapshot})
     return {"ok": True, "result": result, "telemetry": snapshot}
 
 
+@app.post("/api/phoenix/deschedule")
+async def phoenix_deschedule() -> dict[str, Any]:
+    rt = _get_runtime()
+    result = await asyncio.to_thread(rt.k8s.deschedule_rebalance, 2)
+    if result.get("rebalanced"):
+        rt.event_bus.emit(
+            "PHOENIX",
+            "OK",
+            (
+                f"Descheduler (LowNodeUtilization): evicted {len(result.get('evicted_pods', []))} pod(s) "
+                f"from {', '.join(result.get('source_nodes', []))} -> "
+                f"{', '.join(result.get('underutilized_nodes', []))}"
+            ),
+            meta=result,
+        )
+    else:
+        rt.event_bus.emit(
+            "PHOENIX",
+            "INFO",
+            f"Descheduler check: no eviction needed ({result.get('reason', 'balanced')})",
+            meta=result,
+        )
+    snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
+    await rt.broadcast({"type": "telemetry", "data": snapshot})
+    return {
+        "ok": True,
+        "result": result,
+        "message": (
+            f"Descheduler evicted {len(result.get('evicted_pods', []))} pod(s) onto {', '.join(result.get('underutilized_nodes', []))}"
+            if result.get("rebalanced")
+            else f"Cluster already balanced ({result.get('reason', 'no skew')})"
+        ),
+        "telemetry": snapshot,
+    }
+
+
 @app.post("/api/phoenix/autonomy")
 async def phoenix_autonomy(req: AutonomyRequest) -> dict[str, Any]:
     rt = _get_runtime()
     rt.healer.enabled = req.enabled
+    if req.enabled:
+        rt.healer.clear_grace()
     state_label = "ENABLED" if req.enabled else "DISABLED"
     rt.event_bus.emit("PHOENIX", "INFO", f"Autonomous self-healing loop {state_label}")
     snapshot = await asyncio.to_thread(rt.get_enriched_snapshot)
@@ -330,6 +391,14 @@ async def oracle_simulate(req: OracleSimulateRequest) -> dict[str, Any]:
         req.target_rps,
         req.failed_nodes,
     )
+    rt.latest_oracle = result
+    return result
+
+
+@app.post("/api/oracle/auto-predict")
+async def oracle_auto_predict() -> dict[str, Any]:
+    rt = _get_runtime()
+    result = await asyncio.to_thread(rt.oracle.auto_predict, rt.predictor, 25000)
     rt.latest_oracle = result
     return result
 

@@ -70,6 +70,19 @@ def test_oracle_simulator_spike_forecasting() -> None:
     assert high_load["sla_breach"] is True
 
 
+def test_oracle_auto_predict(predictor: FailurePredictor) -> None:
+    bus = EventBus()
+    k8s = K8sClient(force_simulated=True)
+    oracle = OracleSimulator(k8s, bus)
+
+    res = oracle.auto_predict(predictor=predictor, surge_rps=25000)
+    assert "auto_prediction" in res
+    ap = res["auto_prediction"]
+    assert ap["predicted_failing_node"] in {"omega-worker-1", "omega-worker-2", "omega-worker-3"}
+    assert len(ap["node_scores"]) == 3
+    assert "current_spec" in res and "recommended_spec" in res
+
+
 def test_morpheus_evolver_multi_generation_convergence() -> None:
     bus = EventBus()
     k8s = K8sClient()
@@ -173,3 +186,22 @@ def test_phoenix_chaos_and_autonomous_healer(predictor: FailurePredictor) -> Non
     chaos.recover_all_nodes()
     state_after_reset = k8s.get_cluster_state()
     assert all(n["schedulable"] is True for n in state_after_reset["nodes"])
+
+
+def test_phoenix_descheduler_rebalances_empty_node() -> None:
+    k8s = K8sClient(force_simulated=True)
+    for pod in k8s._sim_pods:
+        if pod["node"] == "omega-worker-2":
+            pod["node"] = "omega-worker-1"
+
+    before = {n["name"]: len(n["pods"]) for n in k8s.get_cluster_state()["nodes"]}
+    assert before["omega-worker-2"] == 0
+
+    res = k8s.deschedule_rebalance(max_evictions=2)
+    assert res["ok"] is True
+    assert res["rebalanced"] is True
+    assert len(res["evicted_pods"]) >= 1
+    assert "omega-worker-2" in res["underutilized_nodes"]
+
+    after = {n["name"]: len(n["pods"]) for n in k8s.get_cluster_state()["nodes"]}
+    assert after["omega-worker-2"] >= 1

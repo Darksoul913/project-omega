@@ -4,27 +4,29 @@ import { GlassSpotlightCard } from "./motion/GlassSpotlightCard";
 import { MagneticButton } from "./motion/MagneticButton";
 
 const GRAFANA_URL = "http://localhost:3000";
-const PROMETHEUS_URL = "http://localhost:9090";
+const GRAFANA_DASHBOARD_URL = `${GRAFANA_URL}/d/omega-telemetry/project-omega-autonomous-cloud-telemetry?orgId=1&theme=light`;
+const PROMETHEUS_URL =
+  "http://localhost:9090/graph?g0.expr=up&g0.tab=1&g1.expr=omega_compute_requests_total&g1.tab=0";
 const MINIO_URL = "http://localhost:9001";
 
 const LINKS = [
   {
     name: "Grafana Dashboards",
-    port: ":3000",
-    href: GRAFANA_URL,
+    port: ":3000 · Anonymous viewer",
+    href: GRAFANA_DASHBOARD_URL,
     icon: BarChart3,
     accent: "bg-[#FF9500]/12 text-[#B26200]",
   },
   {
     name: "Prometheus Metrics",
-    port: ":9090",
+    port: ":9090 · Pre-loaded queries",
     href: PROMETHEUS_URL,
     icon: LineChart,
     accent: "bg-[#FF3B30]/10 text-[#D70015]",
   },
   {
     name: "MinIO Snapshot Console",
-    port: ":9001",
+    port: ":9001 · omegaadmin / omegaadmin123",
     href: MINIO_URL,
     icon: Database,
     accent: "bg-[#0071E3]/10 text-[#0071E3]",
@@ -89,7 +91,7 @@ export default function ObservabilityPanel() {
         <div className="relative bg-[#F5F5F7] h-[520px]">
           <iframe
             key={iframeKey}
-            src={`${GRAFANA_URL}/d/omega-overview/omega-autonomous-cloud?orgId=1&kiosk&theme=light`}
+            src={`${GRAFANA_URL}/d/omega-telemetry/project-omega-autonomous-cloud-telemetry?orgId=1&kiosk&theme=light&refresh=5s`}
             title="OMEGA Grafana Dashboard"
             className="w-full h-full border-0"
           />

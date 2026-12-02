@@ -58,6 +58,11 @@ export const omegaApi = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+  descheduleRebalance: () =>
+    apiRequest("/api/phoenix/deschedule", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   setAutonomy: (enabled) =>
     apiRequest("/api/phoenix/autonomy", {
       method: "POST",
@@ -69,6 +74,11 @@ export const omegaApi = {
     apiRequest("/api/oracle/simulate", {
       method: "POST",
       body: JSON.stringify({ target_rps, failed_nodes }),
+    }),
+  autoPredict: () =>
+    apiRequest("/api/oracle/auto-predict", {
+      method: "POST",
+      body: JSON.stringify({}),
     }),
   applyRecommendation: (spec) =>
     apiRequest("/api/oracle/apply-recommendation", {

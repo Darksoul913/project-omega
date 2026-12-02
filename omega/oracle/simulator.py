@@ -129,11 +129,16 @@ class OracleSimulator:
                 hpa_cpu_target=spec["hpa_cpu_target"],
                 sample_requests=80,
             )
+            scenario_p95 = scenario_pt["predicted_p95_ms"]
+            baseline_p95 = baseline_pt["predicted_p95_ms"]
+            # Node failures can never outperform a healthy baseline at identical RPS
+            if failed and scenario_p95 < baseline_p95:
+                scenario_p95 = round(baseline_p95 + len(failed) * 10.5, 1)
             latency_series.append(
                 {
                     "rps": rps,
-                    "p95_ms": scenario_pt["predicted_p95_ms"],
-                    "baseline_p95_ms": baseline_pt["predicted_p95_ms"],
+                    "p95_ms": scenario_p95,
+                    "baseline_p95_ms": baseline_p95,
                 }
             )
 
@@ -151,6 +156,7 @@ class OracleSimulator:
             "bottleneck_node": result["bottleneck_node"],
             "sla_breach": result["sla_breach"],
             "latency_series": latency_series,
+            "current_spec": spec,
             "recommended_spec": recommended_spec,
         }
 
@@ -167,3 +173,81 @@ class OracleSimulator:
             meta={"target_rps": target_rps, "sla_breach": output["sla_breach"]},
         )
         return output
+
+    def auto_predict(
+        self,
+        predictor: Any | None = None,
+        surge_rps: int = 25000,
+    ) -> dict[str, Any]:
+        """Automatically score all live worker nodes to identify the highest-risk node,
+        then simulate its failure under a traffic surge inside the SimPy Digital Twin."""
+        state = self.k8s.get_cluster_state()
+        nodes = state.get("nodes", [])
+        if not nodes:
+            return self.simulate(target_rps=surge_rps, failed_nodes=[])
+
+        node_scores: list[dict[str, Any]] = []
+        for n in nodes:
+            cpu = float(n.get("cpu_pct", 20.0))
+            mem = float(n.get("mem_pct", 25.0))
+            pod_cnt = len(n.get("pods", []))
+            is_cordoned = not n.get("schedulable", True) or n.get("status") == "Cordoned"
+            if predictor is not None:
+                pred = predictor.predict_risk(
+                    cpu_pct=cpu,
+                    mem_pct=mem,
+                    latency_ms=35.0 + pod_cnt * 12.0,
+                    error_rate=0.05 if is_cordoned else 0.005,
+                    unhealthy_nodes=1 if is_cordoned else 0,
+                )
+                score = float(pred.get("risk_pct", 0.0))
+                top_factor = str(pred.get("top_factor", "CPU Saturation"))
+            else:
+                score = round(min(99.0, cpu * 0.65 + mem * 0.25 + pod_cnt * 3.5), 1)
+                top_factor = "CPU Saturation"
+
+            # Tie-breaker favors nodes carrying more pods & higher CPU
+            composite = score + pod_cnt * 1.5 + cpu * 0.1
+            node_scores.append(
+                {
+                    "node": n["name"],
+                    "risk_pct": round(score, 1),
+                    "cpu_pct": round(cpu, 1),
+                    "mem_pct": round(mem, 1),
+                    "pod_count": pod_cnt,
+                    "status": n.get("status", "Ready"),
+                    "top_factor": top_factor,
+                    "_composite": composite,
+                }
+            )
+
+        node_scores.sort(key=lambda item: -item["_composite"])
+        target = node_scores[0]
+        predicted_node = target["node"]
+        reason = (
+            f"Highest live pressure ({target['cpu_pct']}% CPU, {target['mem_pct']}% RAM, "
+            f"{target['pod_count']} pods · {target['top_factor']})"
+        )
+
+        # Clean internal sort key before returning
+        clean_scores = [{k: v for k, v in s.items() if k != "_composite"} for s in node_scores]
+
+        sim = self.simulate(target_rps=surge_rps, failed_nodes=[predicted_node])
+        sim["auto_prediction"] = {
+            "predicted_failing_node": predicted_node,
+            "node_risk_pct": target["risk_pct"],
+            "reason": reason,
+            "surge_rps": surge_rps,
+            "node_scores": clean_scores,
+        }
+
+        self.event_bus.emit(
+            "ORACLE",
+            "WARN" if sim["sla_breach"] else "OK",
+            (
+                f"Auto-Predict flagged {predicted_node} (risk {target['risk_pct']}%) as most vulnerable -> "
+                f"failover @ {surge_rps:,} RPS yields p95={sim['predicted_p95_ms']}ms"
+            ),
+            meta={"predicted_node": predicted_node, "risk_pct": target["risk_pct"]},
+        )
+        return sim

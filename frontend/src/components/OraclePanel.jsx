@@ -18,6 +18,7 @@ import {
   Play,
   Rocket,
   ServerCrash,
+  Sparkles,
 } from "lucide-react";
 import { omegaApi } from "../lib/api";
 import { GlassSpotlightCard } from "./motion/GlassSpotlightCard";
@@ -40,6 +41,7 @@ export default function OraclePanel({ telemetry, onApplied }) {
   const [targetRps, setTargetRps] = useState(25000);
   const [failedNodes, setFailedNodes] = useState([]);
   const [running, setRunning] = useState(false);
+  const [autoPredicting, setAutoPredicting] = useState(false);
   const [applying, setApplying] = useState(false);
   const [result, setResult] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -68,6 +70,28 @@ export default function OraclePanel({ telemetry, onApplied }) {
     }
   };
 
+  const handleAutoPredict = async () => {
+    setAutoPredicting(true);
+    setFeedback(null);
+    try {
+      const data = await omegaApi.autoPredict();
+      setResult(data);
+      if (data?.target_rps) setTargetRps(Number(data.target_rps));
+      if (Array.isArray(data?.failed_nodes)) setFailedNodes(data.failed_nodes);
+      const predicted = data?.auto_prediction?.predicted_failing_node;
+      if (predicted) {
+        setFeedback({
+          type: "ok",
+          text: `Auto-detected highest-risk node: ${predicted} (${data.auto_prediction.node_risk_pct}% risk)`,
+        });
+      }
+    } catch (err) {
+      setFeedback({ type: "err", text: err.message || "Auto-prediction failed" });
+    } finally {
+      setAutoPredicting(false);
+    }
+  };
+
   const handleApply = async () => {
     if (!result?.recommended_spec) return;
     setApplying(true);
@@ -87,6 +111,15 @@ export default function OraclePanel({ telemetry, onApplied }) {
   };
 
   const series = result?.latency_series || [];
+  const liveCompute = telemetry?.deployments?.["compute-worker"] || {};
+  const liveLedger = telemetry?.deployments?.["stateful-ledger"] || {};
+  const currentSpec = result?.current_spec || {
+    worker_replicas: liveCompute.replicas ?? 3,
+    ledger_replicas: liveLedger.replicas ?? 2,
+    cpu_limit_m: liveCompute.cpu_limit_m ?? 500,
+    mem_limit_mb: liveCompute.mem_limit_mb ?? 256,
+    hpa_cpu_target: liveCompute.hpa_cpu_target ?? 70,
+  };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -184,15 +217,31 @@ export default function OraclePanel({ telemetry, onApplied }) {
             </div>
           </div>
 
-          <MagneticButton
-            variant="primary"
-            disabled={running}
-            onClick={handleSimulate}
-            className="w-full py-3 px-5 text-[13px]"
-          >
-            {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-            Run Digital Twin Simulation
-          </MagneticButton>
+          <div className="space-y-2.5">
+            <MagneticButton
+              variant="secondary"
+              disabled={autoPredicting || running}
+              onClick={handleAutoPredict}
+              className="w-full py-2.5 px-4 text-[12.5px] border-[#5856D6]/25 text-[#5856D6] bg-[#5856D6]/[0.06] hover:bg-[#5856D6]/[0.11]"
+            >
+              {autoPredicting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
+              Auto-Predict Highest-Risk Failure
+            </MagneticButton>
+
+            <MagneticButton
+              variant="primary"
+              disabled={running || autoPredicting}
+              onClick={handleSimulate}
+              className="w-full py-3 px-5 text-[13px]"
+            >
+              {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+              Run Digital Twin Simulation
+            </MagneticButton>
+          </div>
         </div>
 
         {feedback && (
@@ -327,38 +376,109 @@ export default function OraclePanel({ telemetry, onApplied }) {
           </div>
         </div>
 
-        {/* Recommended Spec + Apply Button */}
-        {result?.recommended_spec && (
-          <div className="rounded-[20px] bg-[#0071E3]/[0.05] border border-[#0071E3]/15 p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#0071E3]">
-                <Cpu className="w-4 h-4" />
-                Recommended Cluster Specification
+        {/* Auto-Prediction Diagnosis Banner */}
+        {result?.auto_prediction && (
+          <div className="rounded-[18px] bg-[#5856D6]/[0.06] border border-[#5856D6]/20 px-4 py-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#5856D6]">
+                <Sparkles className="w-3.5 h-3.5" />
+                Auto-Predicted Failure Target: {result.auto_prediction.predicted_failing_node}
               </div>
-              <div className="flex flex-wrap gap-3 text-[12px] text-[#1D1D1F] tabular-nums">
-                <span>Workers: <strong>{result.recommended_spec.worker_replicas}</strong></span>
-                <span>Ledger: <strong>{result.recommended_spec.ledger_replicas}</strong></span>
-                <span>CPU: <strong>{result.recommended_spec.cpu_limit_m}m</strong></span>
-                <span>Mem: <strong>{result.recommended_spec.mem_limit_mb}Mi</strong></span>
-                <span>HPA: <strong>{result.recommended_spec.hpa_cpu_target}%</strong></span>
-              </div>
+              <span className="text-[11px] font-medium text-[#6E6E73]">
+                {result.auto_prediction.reason}
+              </span>
             </div>
-
-            <MagneticButton
-              variant="success"
-              disabled={applying}
-              onClick={handleApply}
-              className="px-4 py-2.5 text-[12px]"
-            >
-              {applying ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Rocket className="w-3.5 h-3.5" />
-              )}
-              Apply Recommended Scaling
-            </MagneticButton>
+            {Array.isArray(result.auto_prediction.node_scores) && (
+              <div className="flex flex-wrap gap-2">
+                {result.auto_prediction.node_scores.map((ns) => (
+                  <span
+                    key={ns.node}
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium tabular-nums border ${
+                      ns.node === result.auto_prediction.predicted_failing_node
+                        ? "bg-[#FF3B30]/10 border-[#FF3B30]/25 text-[#D70015]"
+                        : "bg-white/80 border-black/[0.06] text-[#6E6E73]"
+                    }`}
+                  >
+                    {ns.node}: {ns.risk_pct}% risk ({ns.pod_count} pods)
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
+
+        {/* Current Live Spec vs Recommended Spec + Apply Button */}
+        <div className="space-y-3">
+          <div className="rounded-[18px] bg-white/80 border border-black/[0.06] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-[12px] font-semibold text-[#6E6E73]">
+              Current Live Cluster Specification
+            </div>
+            <div className="flex flex-wrap gap-3 text-[12px] text-[#1D1D1F] tabular-nums">
+              <span>Compute Pods: <strong>{currentSpec.worker_replicas}</strong></span>
+              <span>Ledger Pods: <strong>{currentSpec.ledger_replicas}</strong></span>
+              <span>CPU: <strong>{currentSpec.cpu_limit_m}m</strong></span>
+              <span>Mem: <strong>{currentSpec.mem_limit_mb}Mi</strong></span>
+              <span>HPA: <strong>{currentSpec.hpa_cpu_target}%</strong></span>
+            </div>
+          </div>
+
+          {result?.recommended_spec && (
+            <div className="rounded-[20px] bg-[#0071E3]/[0.05] border border-[#0071E3]/15 p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#0071E3]">
+                  <Cpu className="w-4 h-4" />
+                  Recommended Cluster Specification (Current → Recommended)
+                </div>
+                <div className="flex flex-wrap gap-3 text-[12px] text-[#1D1D1F] tabular-nums">
+                  <span>
+                    Compute Pods:{" "}
+                    <strong>
+                      {currentSpec.worker_replicas} → {result.recommended_spec.worker_replicas}
+                    </strong>
+                  </span>
+                  <span>
+                    Ledger Pods:{" "}
+                    <strong>
+                      {currentSpec.ledger_replicas} → {result.recommended_spec.ledger_replicas}
+                    </strong>
+                  </span>
+                  <span>
+                    CPU:{" "}
+                    <strong>
+                      {currentSpec.cpu_limit_m}m → {result.recommended_spec.cpu_limit_m}m
+                    </strong>
+                  </span>
+                  <span>
+                    Mem:{" "}
+                    <strong>
+                      {currentSpec.mem_limit_mb}Mi → {result.recommended_spec.mem_limit_mb}Mi
+                    </strong>
+                  </span>
+                  <span>
+                    HPA:{" "}
+                    <strong>
+                      {currentSpec.hpa_cpu_target}% → {result.recommended_spec.hpa_cpu_target}%
+                    </strong>
+                  </span>
+                </div>
+              </div>
+
+              <MagneticButton
+                variant="success"
+                disabled={applying}
+                onClick={handleApply}
+                className="px-4 py-2.5 text-[12px]"
+              >
+                {applying ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Rocket className="w-3.5 h-3.5" />
+                )}
+                Apply Recommended Scaling
+              </MagneticButton>
+            </div>
+          )}
+        </div>
       </GlassSpotlightCard>
     </div>
   );

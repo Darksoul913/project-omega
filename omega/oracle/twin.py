@@ -32,7 +32,8 @@ class DigitalTwin:
         sample_requests: int = 120,
     ) -> dict[str, Any]:
         """Run a SimPy discrete-event simulation and return latency, queue, and availability KPIs."""
-        rng = random.Random(self.seed + int(target_rps) + worker_replicas * 7 + cpu_limit_m)
+        # Common Random Numbers: seed depends only on RPS so baseline vs failure comparisons are fair
+        rng = random.Random(self.seed + int(target_rps) * 31)
         failed_set = set(failed_nodes or [])
         active_nodes = [n for n in nodes if n not in failed_set]
 
@@ -59,17 +60,21 @@ class DigitalTwin:
             pods_per_node[active_nodes[i % len(active_nodes)]] += 1
 
         # Effective throughput capacity per node (in RPS)
-        # 1 pod @ 500m CPU handles ~2200 RPS comfortably; node total capped by NODE_CPU_CAPACITY_M
+        # Losing worker nodes reduces fault-domain parallelism and introduces shared-core contention
         hpa_headroom = 1.0 + max(0.0, (70 - hpa_cpu_target) * 0.004)
         mem_factor = 1.0 if mem_limit_mb >= 256 else 0.85
+        node_health_ratio = len(active_nodes) / max(1, len(nodes))
+        contention_factor = node_health_ratio ** 0.75
         node_capacity_rps: dict[str, float] = {}
         for n in active_nodes:
             pod_cnt = max(1, pods_per_node[n])
             allocated_cpu_m = min(self.NODE_CPU_CAPACITY_M, pod_cnt * cpu_limit_m)
-            node_capacity_rps[n] = (allocated_cpu_m / 500.0) * 2200.0 * hpa_headroom * mem_factor
+            node_capacity_rps[n] = (
+                (allocated_cpu_m / 500.0) * 2200.0 * hpa_headroom * mem_factor * contention_factor
+            )
 
         total_worker_cap = sum(node_capacity_rps.values())
-        ledger_cap_rps = ledger_replicas * 3800.0 * (cpu_limit_m / 500.0) ** 0.5
+        ledger_cap_rps = ledger_replicas * 3800.0 * (cpu_limit_m / 500.0) ** 0.5 * contention_factor
         effective_cluster_cap = min(total_worker_cap, ledger_cap_rps * 1.45)
 
         # Build SimPy discrete-event environment
@@ -86,14 +91,14 @@ class DigitalTwin:
         dropped = 0
 
         # Scale inter-arrival & service times into SimPy time units (ms)
-        # Mean inter-arrival time across sample_requests reflects load ratio rho = target_rps / cap
         rho = target_rps / max(1.0, effective_cluster_cap)
         total_slots = sum(r.capacity for r in node_resources.values())
 
-        # Base service time per request in ms (compute + ledger roundtrip)
+        # Base service time per request in ms (compute + ledger roundtrip + failover rerouting overhead)
         compute_base_ms = 11.0 * (500.0 / cpu_limit_m) ** 0.35
         ledger_base_ms = 6.0 + (4.0 / max(1, ledger_replicas))
-        mean_service_ms = compute_base_ms + ledger_base_ms
+        failover_overhead_ms = len(failed_set) * 14.0
+        mean_service_ms = (compute_base_ms + ledger_base_ms) / max(0.45, contention_factor) + failover_overhead_ms
 
         # Set inter-arrival time so simulated utilization matches cluster rho
         inter_arrival_ms = mean_service_ms / max(0.05, rho * total_slots)

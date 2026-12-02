@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -16,6 +16,7 @@ import {
   HeartPulse,
   Loader2,
   RotateCcw,
+  Scale,
   ShieldAlert,
   Skull,
   Zap,
@@ -45,10 +46,22 @@ export default function PhoenixPanel({ telemetry, recoveryHistory = [], onAction
     { name: "omega-worker-2" },
     { name: "omega-worker-3" },
   ];
+
+  useEffect(() => {
+    if (nodes.length > 0 && !nodes.some((n) => n.name === selectedNode)) {
+      const preferred = nodes.find((n) => n.name.includes("worker2")) || nodes[0];
+      setSelectedNode(preferred.name);
+    }
+  }, [nodes, selectedNode]);
+
   const autonomyEnabled = Boolean(telemetry?.autonomy_enabled);
   const riskPct = Number(telemetry?.collapse_risk_pct ?? 0);
   const riskTopFactor = telemetry?.risk_top_factor || "nominal";
   const pytorchDevice = (telemetry?.pytorch_device || "CPU").toUpperCase();
+  const activeCpuSpike = telemetry?.active_cpu_spike || null;
+  const activePodCrash = telemetry?.active_pod_crash || null;
+  const ledgerCorrupted = Boolean(telemetry?.ledger_corrupted);
+  const cordonedNodes = nodes.filter((n) => n.status === "Cordoned" || n.schedulable === false);
 
   const history = Array.isArray(telemetry?.history) ? telemetry.history : [];
   const chartData = history.map((pt, idx) => ({
@@ -158,6 +171,39 @@ export default function PhoenixPanel({ telemetry, recoveryHistory = [], onAction
               )}
               Execute Autonomous Recovery
             </MagneticButton>
+
+            {/* Active Fault Indicators */}
+            {(activeCpuSpike || activePodCrash || ledgerCorrupted || cordonedNodes.length > 0) && (
+              <div className="flex flex-wrap gap-2">
+                {cordonedNodes.map((n) => (
+                  <span
+                    key={n.name}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FF3B30]/12 border border-[#FF3B30]/25 text-[#D70015]"
+                  >
+                    <Skull className="w-3 h-3" />
+                    Node Cordoned: {n.name}
+                  </span>
+                ))}
+                {activePodCrash && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FF9500]/15 border border-[#FF9500]/30 text-[#B26200]">
+                    <Bomb className="w-3 h-3" />
+                    Pod Crash Recovering: {activePodCrash.pod_name}
+                  </span>
+                )}
+                {activeCpuSpike && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FF9500]/15 border border-[#FF9500]/30 text-[#B26200]">
+                    <Zap className="w-3 h-3" />
+                    CPU Spike Active ({activeCpuSpike.service})
+                  </span>
+                )}
+                {ledgerCorrupted && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FF3B30]/12 border border-[#FF3B30]/25 text-[#D70015]">
+                    <DatabaseZap className="w-3 h-3" />
+                    Ledger DB Corrupted — Restore in Chronos
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Fault Injection */}
             <div className="pt-4 border-t border-black/[0.06] space-y-3">
@@ -277,6 +323,26 @@ export default function PhoenixPanel({ telemetry, recoveryHistory = [], onAction
                     <RotateCcw className="w-3.5 h-3.5" />
                   )}
                   Reset Cluster
+                </MagneticButton>
+
+                <MagneticButton
+                  variant="secondary"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    runAction(
+                      "deschedule",
+                      () => omegaApi.descheduleRebalance(),
+                      "Descheduler rebalanced workloads"
+                    )
+                  }
+                  className="col-span-2 px-3.5 py-2.5 text-[12px]"
+                >
+                  {busyAction === "deschedule" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Scale className="w-3.5 h-3.5 text-[#0071E3]" />
+                  )}
+                  Descheduler: Rebalance Underutilized Nodes
                 </MagneticButton>
               </div>
             </div>

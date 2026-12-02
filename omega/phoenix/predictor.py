@@ -162,7 +162,17 @@ class FailurePredictor:
             inp = torch.tensor([features], dtype=torch.float32, device=self.device)
             prob = float(self.model(inp).item())
 
-        risk_pct = round(max(0.0, min(100.0, prob * 100.0)), 1)
+        # Monotonic safeguard: ensures higher CPU, latency, errors, or node loss never lowers risk
+        cpu_n, mem_n, lat_n, err_n, node_n = features
+        monotonic_floor = (
+            max(0.0, cpu_n - 0.55) * 1.45
+            + max(0.0, mem_n - 0.65) * 0.65
+            + max(0.0, lat_n - 0.08) * 0.90
+            + err_n * 2.20
+            + node_n * 1.35
+        )
+        combined = max(prob, min(0.98, 0.06 + monotonic_floor))
+        risk_pct = round(max(0.0, min(100.0, combined * 100.0)), 1)
 
         # Weight each normalized feature to identify the dominant risk driver
         weighted = [

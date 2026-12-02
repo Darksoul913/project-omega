@@ -41,11 +41,14 @@ class ChaosEngine:
     def crash_pod(self, service: str = "compute-worker") -> dict[str, Any]:
         """Terminate a pod belonging to `service` to test self-healing restart."""
         result = self.k8s.delete_pod(service)
+        pod_name = str(result.get("deleted_pod", service))
+        pod_node = str(result.get("node", ""))
+        self.k8s.set_pod_crash(service=service, pod_name=pod_name, node=pod_node, duration_s=12)
         level = "WARN" if result.get("ok") else "ERROR"
         self.event_bus.emit(
             "PHOENIX",
             level,
-            f"CHAOS: Crashed pod {result.get('deleted_pod', service)} in service {service}",
+            f"CHAOS: Crashed pod {pod_name} in service {service} (recovery in progress)",
             meta=result,
         )
         return result
@@ -60,11 +63,11 @@ class ChaosEngine:
         gateway_triggered = False
         if self.k8s.is_live:
             try:
-                resp = httpx.post(
-                    f"{self.settings.GATEWAY_URL}/fault/cpu-stress",
-                    json={"duration_s": duration_s},
-                    timeout=1.5,
-                )
+                with httpx.Client(trust_env=False, timeout=1.5) as client:
+                    resp = client.post(
+                        f"{self.settings.GATEWAY_URL}/compute/fault/cpu-stress",
+                        json={"duration_s": duration_s},
+                    )
                 gateway_triggered = resp.status_code < 400
             except Exception:
                 gateway_triggered = False

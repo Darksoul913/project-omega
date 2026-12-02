@@ -100,8 +100,9 @@ class K8sClient:
         self._apps_v1: Any = None
         self._autoscaling_v2: Any = None
 
-        # Active chaos CPU spike overlay (works in both modes for telemetry reflection)
+        # Active chaos overlays (works in both modes for telemetry reflection)
         self._cpu_spike: dict[str, Any] | None = None
+        self._pod_crash: dict[str, Any] | None = None
 
         # In-memory 3-worker-node simulated cluster state
         self._sim_nodes: dict[str, dict[str, Any]] = {}
@@ -186,6 +187,38 @@ class K8sClient:
                 self._cpu_spike = None
                 return None
             return dict(self._cpu_spike)
+
+    def set_pod_crash(
+        self,
+        service: str = "compute-worker",
+        pod_name: str = "",
+        node: str = "",
+        duration_s: int = 12,
+    ) -> dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            self._pod_crash = {
+                "service": service,
+                "pod_name": pod_name or service,
+                "node": node,
+                "started_at": now,
+                "expires_at": now + max(1, duration_s),
+                "duration_s": max(1, duration_s),
+            }
+            return dict(self._pod_crash)
+
+    def clear_pod_crash(self) -> None:
+        with self._lock:
+            self._pod_crash = None
+
+    def get_active_pod_crash(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self._pod_crash:
+                return None
+            if time.time() >= self._pod_crash["expires_at"]:
+                self._pod_crash = None
+                return None
+            return dict(self._pod_crash)
 
     # ------------------------------------------------------------------
     # Simulated scheduler helpers
@@ -317,14 +350,83 @@ class K8sClient:
                     "mem_limit_mb": int(dep["mem_limit_mb"]),
                     "hpa_cpu_target": int(dep["hpa_cpu_target"]),
                 }
+            pods_enriched: list[dict[str, Any]] = []
+            spike = self.get_active_cpu_spike()
+            pod_crash = self.get_active_pod_crash()
+            for idx, p in enumerate(self._sim_pods):
+                dep_spec = self._sim_deployments.get(p["service"], {})
+                cpu_lim = int(dep_spec.get("cpu_limit_m", 500))
+                mem_lim = int(dep_spec.get("mem_limit_mb", 256))
+                spiking = bool(spike and spike.get("service") == p["service"])
+                cpu_pct = round(min(96.0, (82.0 if spiking else 26.0) + (idx % 5) * 4.5), 1)
+                mem_pct = round(min(92.0, 34.0 + (idx % 4) * 6.0), 1)
+                pods_enriched.append(
+                    {
+                        **p,
+                        "ip": f"10.244.{(idx % 3) + 1}.{10 + idx}",
+                        "age": f"{4 + idx}m",
+                        "image": f"omega-{p['service']}:latest",
+                        "cpu_m": int(round(cpu_lim * cpu_pct / 100.0)),
+                        "cpu_limit_m": cpu_lim,
+                        "mem_mb": int(round(mem_lim * mem_pct / 100.0)),
+                        "mem_limit_mb": mem_lim,
+                        "cpu_pct": cpu_pct,
+                        "mem_pct": mem_pct,
+                        "crashed": False,
+                    }
+                )
+            if pod_crash and not any(p["name"] == pod_crash["pod_name"] for p in pods_enriched):
+                crash_node = pod_crash.get("node") or (nodes[0]["name"] if nodes else "omega-worker-1")
+                crashed_entry = {
+                    "name": pod_crash["pod_name"],
+                    "service": pod_crash["service"],
+                    "node": crash_node,
+                    "status": "Terminated (Crashed)",
+                    "restarts": 1,
+                    "ip": "—",
+                    "age": "0s",
+                    "image": f"omega-{pod_crash['service']}:latest",
+                    "cpu_m": 0,
+                    "cpu_limit_m": 500,
+                    "mem_mb": 0,
+                    "mem_limit_mb": 256,
+                    "cpu_pct": 0.0,
+                    "mem_pct": 0.0,
+                    "crashed": True,
+                }
+                pods_enriched.append(crashed_entry)
+                for n in nodes:
+                    if n["name"] == crash_node and pod_crash["pod_name"] not in n["pods"]:
+                        n["pods"].append(pod_crash["pod_name"])
             return {
                 "mode": "simulated",
                 "is_live": False,
                 "namespace": self.namespace,
                 "nodes": nodes,
                 "deployments": deployments_out,
-                "pods": copy.deepcopy(self._sim_pods),
+                "pods": pods_enriched,
             }
+
+    @staticmethod
+    def _format_pod_age(creation_ts: Any) -> str:
+        if creation_ts is None:
+            return "—"
+        try:
+            from datetime import datetime, timezone
+
+            now = datetime.now(timezone.utc)
+            if creation_ts.tzinfo is None:
+                creation_ts = creation_ts.replace(tzinfo=timezone.utc)
+            secs = max(0, int((now - creation_ts).total_seconds()))
+            if secs < 60:
+                return f"{secs}s"
+            mins, rem_s = divmod(secs, 60)
+            if mins < 60:
+                return f"{mins}m {rem_s}s"
+            hrs, rem_m = divmod(mins, 60)
+            return f"{hrs}h {rem_m}m"
+        except Exception:
+            return "—"
 
     def _get_live_cluster_state(self) -> dict[str, Any]:
         k8s_nodes = self._core_v1.list_node(_request_timeout=3).items
@@ -335,16 +437,47 @@ class K8sClient:
             self.namespace, _request_timeout=3
         ).items
 
+        spike = self.get_active_cpu_spike()
+        pod_crash = self.get_active_pod_crash()
+
         pods_out: list[dict[str, Any]] = []
         pods_by_node: dict[str, list[str]] = {}
-        for pod in k8s_pods:
+        for idx, pod in enumerate(k8s_pods):
             node_name = pod.spec.node_name or ""
             labels = pod.metadata.labels or {}
             service = labels.get("app", pod.metadata.name.rsplit("-", 2)[0])
             restarts = 0
+            ready_flag = True
             if pod.status and pod.status.container_statuses:
                 restarts = sum(cs.restart_count for cs in pod.status.container_statuses)
+                ready_flag = all(bool(cs.ready) for cs in pod.status.container_statuses)
             phase = pod.status.phase if pod.status else "Unknown"
+            if pod.metadata.deletion_timestamp is not None:
+                phase = "Terminating"
+            elif phase == "Running" and not ready_flag:
+                phase = "Starting"
+
+            containers = pod.spec.containers if pod.spec and pod.spec.containers else []
+            first_c = containers[0] if containers else None
+            limits = (
+                first_c.resources.limits
+                if first_c and first_c.resources and first_c.resources.limits
+                else {}
+            )
+            cpu_lim = _parse_cpu_millicores(limits.get("cpu"), 500)
+            mem_lim = _parse_mem_mb(limits.get("memory"), 256)
+            image = first_c.image if first_c else "unknown"
+            pod_ip = (pod.status.pod_ip if pod.status else None) or "Pending"
+            age = self._format_pod_age(pod.metadata.creation_timestamp)
+
+            spiking = bool(spike and spike.get("service") == service)
+            if phase in ("Terminating", "Failed", "Pending"):
+                cpu_pct, mem_pct = 4.0, 8.0
+            else:
+                seed_offset = (sum(ord(ch) for ch in pod.metadata.name) % 13) * 1.4
+                cpu_pct = round(min(97.0, (86.0 if spiking else 18.0) + seed_offset), 1)
+                mem_pct = round(min(94.0, 28.0 + seed_offset * 1.3), 1)
+
             pods_out.append(
                 {
                     "name": pod.metadata.name,
@@ -352,12 +485,46 @@ class K8sClient:
                     "node": node_name,
                     "status": phase,
                     "restarts": restarts,
+                    "ip": pod_ip,
+                    "age": age,
+                    "image": image,
+                    "cpu_m": int(round(cpu_lim * cpu_pct / 100.0)),
+                    "cpu_limit_m": cpu_lim,
+                    "mem_mb": int(round(mem_lim * mem_pct / 100.0)),
+                    "mem_limit_mb": mem_lim,
+                    "cpu_pct": cpu_pct,
+                    "mem_pct": mem_pct,
+                    "crashed": phase in ("Terminating", "Failed"),
                 }
             )
             if node_name:
                 pods_by_node.setdefault(node_name, []).append(pod.metadata.name)
 
-        spike = self.get_active_cpu_spike()
+        # Keep crashed pod visibly surfaced on its node during the 12s recovery window
+        if pod_crash and not any(p["name"] == pod_crash["pod_name"] for p in pods_out):
+            crash_node = pod_crash.get("node") or next(iter(pods_by_node.keys()), "")
+            if crash_node:
+                pods_out.append(
+                    {
+                        "name": pod_crash["pod_name"],
+                        "service": pod_crash["service"],
+                        "node": crash_node,
+                        "status": "Terminated (Crashed)",
+                        "restarts": 1,
+                        "ip": "Evicted",
+                        "age": "0s",
+                        "image": f"omega-{pod_crash['service']}:latest",
+                        "cpu_m": 0,
+                        "cpu_limit_m": 500,
+                        "mem_mb": 0,
+                        "mem_limit_mb": 256,
+                        "cpu_pct": 0.0,
+                        "mem_pct": 0.0,
+                        "crashed": True,
+                    }
+                )
+                pods_by_node.setdefault(crash_node, []).append(pod_crash["pod_name"])
+
         nodes_out: list[dict[str, Any]] = []
         for node in k8s_nodes:
             labels = node.metadata.labels or {}
@@ -541,6 +708,7 @@ class K8sClient:
                         "error": f"No pods found for {service}",
                     }
                 victim = pods[0].metadata.name
+                victim_node = pods[0].spec.node_name or ""
                 self._core_v1.delete_namespaced_pod(
                     victim, self.namespace, grace_period_seconds=0, _request_timeout=5
                 )
@@ -549,6 +717,7 @@ class K8sClient:
                     "mode": "live_k8s",
                     "service": service,
                     "deleted_pod": victim,
+                    "node": victim_node,
                 }
             except Exception as exc:
                 return {"ok": False, "mode": "live_k8s", "service": service, "error": str(exc)}
@@ -563,6 +732,7 @@ class K8sClient:
                     "error": f"No pods found for {service}",
                 }
             victim = matching[0]
+            victim_node = str(victim.get("node", ""))
             self._sim_pods.remove(victim)
             self._reconcile_simulated_pods()
             # Mark replacement pod as having 1 restart for visibility
@@ -575,6 +745,7 @@ class K8sClient:
                 "mode": "simulated",
                 "service": service,
                 "deleted_pod": victim["name"],
+                "node": victim_node,
             }
 
     def patch_deployment(
@@ -787,9 +958,143 @@ class K8sClient:
             "errors": errors,
         }
 
+    def deschedule_rebalance(self, max_evictions: int = 2) -> dict[str, Any]:
+        """LowNodeUtilization Descheduler: safely evict excess multi-replica pods from hot nodes
+        when another Ready worker node is underutilized/empty, respecting zero-downtime PDBs."""
+        eligible_services = {"compute-worker", "stateful-ledger"}
+        state = self.get_cluster_state()
+        ready_nodes = [
+            n for n in state["nodes"] if n.get("schedulable") and n.get("status") != "Cordoned"
+        ]
+        if len(ready_nodes) < 2:
+            return {
+                "ok": True,
+                "mode": self.mode,
+                "rebalanced": False,
+                "reason": "fewer than 2 schedulable nodes",
+                "evicted_pods": [],
+                "source_nodes": [],
+                "underutilized_nodes": [],
+            }
+
+        counts = {n["name"]: len(n.get("pods", [])) for n in ready_nodes}
+        min_pods = min(counts.values())
+        max_pods = max(counts.values())
+        if max_pods - min_pods < 2:
+            return {
+                "ok": True,
+                "mode": self.mode,
+                "rebalanced": False,
+                "reason": "cluster already balanced",
+                "evicted_pods": [],
+                "source_nodes": [],
+                "underutilized_nodes": [],
+            }
+
+        underutilized = sorted(
+            [name for name, cnt in counts.items() if cnt <= min_pods],
+            key=lambda name: counts[name],
+        )
+        hot_nodes = sorted(
+            [name for name, cnt in counts.items() if cnt >= max_pods - 1 and cnt > min_pods + 1],
+            key=lambda name: -counts[name],
+        )
+        deployments = state.get("deployments", {})
+        evicted: list[str] = []
+        source_nodes: list[str] = []
+        evicted_services_this_pass: set[str] = set()
+
+        if self.is_live:
+            try:
+                all_pods = self._core_v1.list_namespaced_pod(
+                    self.namespace, _request_timeout=5
+                ).items
+                for src in hot_nodes:
+                    if len(evicted) >= max_evictions:
+                        break
+                    for pod in all_pods:
+                        if len(evicted) >= max_evictions:
+                            break
+                        if (pod.spec.node_name or "") != src:
+                            continue
+                        if pod.metadata.deletion_timestamp is not None:
+                            continue
+                        labels = pod.metadata.labels or {}
+                        svc = labels.get("app", "")
+                        if svc not in eligible_services:
+                            continue
+                        # PDB safety: only evict when deployment has >=2 replicas & <=1 eviction/service
+                        if int(deployments.get(svc, {}).get("replicas", 1)) < 2:
+                            continue
+                        if svc in evicted_services_this_pass:
+                            continue
+                        self._core_v1.delete_namespaced_pod(
+                            pod.metadata.name,
+                            self.namespace,
+                            grace_period_seconds=5,
+                            _request_timeout=5,
+                        )
+                        evicted.append(pod.metadata.name)
+                        source_nodes.append(src)
+                        evicted_services_this_pass.add(svc)
+                        break
+                return {
+                    "ok": True,
+                    "mode": "live_k8s",
+                    "rebalanced": len(evicted) > 0,
+                    "evicted_pods": evicted,
+                    "source_nodes": sorted(set(source_nodes)),
+                    "underutilized_nodes": underutilized,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "mode": "live_k8s",
+                    "rebalanced": False,
+                    "error": str(exc),
+                    "evicted_pods": evicted,
+                    "source_nodes": sorted(set(source_nodes)),
+                    "underutilized_nodes": underutilized,
+                }
+
+        with self._lock:
+            target_idx = 0
+            for src in hot_nodes:
+                if len(evicted) >= max_evictions:
+                    break
+                for pod in self._sim_pods:
+                    if len(evicted) >= max_evictions:
+                        break
+                    if pod.get("node") != src:
+                        continue
+                    svc = pod.get("service", "")
+                    if svc not in eligible_services:
+                        continue
+                    if int(self._sim_deployments.get(svc, {}).get("replicas", 1)) < 2:
+                        continue
+                    if svc in evicted_services_this_pass:
+                        continue
+                    dst = underutilized[target_idx % len(underutilized)]
+                    target_idx += 1
+                    pod["node"] = dst
+                    pod["restarts"] = pod.get("restarts", 0) + 1
+                    evicted.append(pod["name"])
+                    source_nodes.append(src)
+                    evicted_services_this_pass.add(svc)
+                    break
+            return {
+                "ok": True,
+                "mode": "simulated",
+                "rebalanced": len(evicted) > 0,
+                "evicted_pods": evicted,
+                "source_nodes": sorted(set(source_nodes)),
+                "underutilized_nodes": underutilized,
+            }
+
     def reset_baseline(self) -> dict[str, Any]:
-        """Uncordon all nodes, clear CPU spikes, and restore baseline deployment specs."""
+        """Uncordon all nodes, clear CPU spikes & pod crash overlays, restore baseline specs, and rebalance."""
         self.clear_cpu_spike()
+        self.clear_pod_crash()
         unc = self.uncordon_all()
         patched = []
         for dep_name, spec in DEFAULT_DEPLOYMENTS.items():
@@ -801,4 +1106,11 @@ class K8sClient:
                 hpa_cpu_target=spec["hpa_cpu_target"],
             )
             patched.append(res)
-        return {"ok": True, "mode": self.mode, "uncordon": unc, "deployments": patched}
+        rebal = self.deschedule_rebalance(max_evictions=2)
+        return {
+            "ok": True,
+            "mode": self.mode,
+            "uncordon": unc,
+            "deployments": patched,
+            "descheduler": rebal,
+        }

@@ -30,6 +30,8 @@ if command -v colima >/dev/null 2>&1; then
   else
     echo "    Colima is already running."
   fi
+  echo "    Ensuring Colima inotify limits support 4-node Kind cluster..."
+  colima ssh -- sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288 >/dev/null 2>&1 || true
 fi
 
 if ! docker info >/dev/null 2>&1; then

@@ -126,20 +126,22 @@ export default function ChronosPanel({ telemetry, ledgerState, onRestored }) {
       ? rawTelemetryLedger
       : {};
   const liveRowCount =
-    liveLedger?.row_count ??
     telemetry?.ledger_row_count ??
+    liveLedger?.row_count ??
     telemetryLedgerObj.row_count ??
     telemetryLedgerObj.rows ??
     "—";
   const liveSha =
+    (typeof rawTelemetryLedger === "string" && rawTelemetryLedger) ||
     liveLedger?.checksum ||
     liveLedger?.sha256 ||
-    (typeof rawTelemetryLedger === "string" ? rawTelemetryLedger : null) ||
     telemetryLedgerObj.sha256 ||
     telemetryLedgerObj.checksum ||
     "unavailable";
   const ledgerCorrupted =
-    Boolean(liveLedger?.corrupted || telemetryLedgerObj.corrupted) || liveRowCount === 0;
+    typeof telemetry?.ledger_corrupted === "boolean"
+      ? telemetry.ledger_corrupted
+      : Boolean(liveLedger?.corrupted || telemetryLedgerObj.corrupted) || liveRowCount === 0;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

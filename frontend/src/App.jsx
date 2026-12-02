@@ -168,6 +168,7 @@ export default function App() {
             nodes={telemetry?.nodes}
             pods={telemetry?.pods}
             deployments={telemetry?.deployments}
+            activePodCrash={telemetry?.active_pod_crash}
           />
         </Reveal>
 

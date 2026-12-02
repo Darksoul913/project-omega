@@ -43,6 +43,7 @@ class AutonomousHealer:
         self.history: list[dict[str, Any]] = []
         self._cooldown_s = cooldown_s
         self._last_heal_ts: float = 0.0
+        self._grace_until: float = 0.0
 
         torch.manual_seed(seed)
         np.random.seed(seed)
@@ -209,10 +210,30 @@ class AutonomousHealer:
         }
         return vec, context
 
+    def _run_descheduler(self, max_evictions: int = 2) -> str:
+        """Invoke LowNodeUtilization descheduler if a Ready node is underutilized/empty."""
+        rebal = self.k8s.deschedule_rebalance(max_evictions=max_evictions)
+        if rebal.get("rebalanced"):
+            evicted = rebal.get("evicted_pods", [])
+            dsts = rebal.get("underutilized_nodes", [])
+            srcs = rebal.get("source_nodes", [])
+            msg = (
+                f"Descheduler (LowNodeUtilization): evicted {len(evicted)} excess pod(s) "
+                f"from {', '.join(srcs)} to rebalance onto {', '.join(dsts)}"
+            )
+            self.event_bus.emit("PHOENIX", "OK", msg, meta=rebal)
+            return f" + {msg}"
+        return ""
+
     def _apply_action(self, action: str, context: dict[str, Any]) -> dict[str, Any]:
         if action == "uncordon_node":
             res = self.k8s.uncordon_all()
-            return {"action": action, "detail": f"Uncordoned nodes: {res.get('uncordoned', [])}", "result": res}
+            desched_note = self._run_descheduler(max_evictions=2)
+            return {
+                "action": action,
+                "detail": f"Uncordoned nodes: {res.get('uncordoned', [])}{desched_note}",
+                "result": res,
+            }
 
         if action == "chronos_rollback" and self.chronos is not None:
             snaps = self.chronos.list_snapshots()
@@ -231,6 +252,7 @@ class AutonomousHealer:
 
         if action == "scale_out":
             self.k8s.clear_cpu_spike()
+            self.k8s.clear_pod_crash()
             dep = context["cluster"]["deployments"].get("compute-worker", {})
             new_replicas = max(4, min(12, int(dep.get("replicas", 3)) + 1))
             new_cpu = max(650, int(dep.get("cpu_limit_m", 500)))
@@ -242,14 +264,16 @@ class AutonomousHealer:
                 mem_limit_mb=new_mem,
                 hpa_cpu_target=65,
             )
+            desched_note = self._run_descheduler(max_evictions=2)
             return {
                 "action": action,
-                "detail": f"Scaled compute-worker to {new_replicas} replicas ({new_cpu}m CPU) & mitigated spike",
+                "detail": f"Scaled compute-worker to {new_replicas} replicas ({new_cpu}m CPU) & mitigated spike{desched_note}",
                 "result": res,
             }
 
         # Default: reschedule_pods
         self.k8s.clear_cpu_spike()
+        self.k8s.clear_pod_crash()
         dep = context["cluster"]["deployments"].get("compute-worker", {})
         target_replicas = max(3, int(dep.get("replicas", 3)))
         res = self.k8s.patch_deployment(
@@ -259,9 +283,10 @@ class AutonomousHealer:
             mem_limit_mb=max(256, int(dep.get("mem_limit_mb", 256))),
             hpa_cpu_target=70,
         )
+        desched_note = self._run_descheduler(max_evictions=2)
         return {
             "action": "reschedule_pods",
-            "detail": f"Rebalanced and restored compute-worker to {target_replicas} healthy pods",
+            "detail": f"Rebalanced and restored compute-worker to {target_replicas} healthy pods{desched_note}",
             "result": res,
         }
 
@@ -300,12 +325,21 @@ class AutonomousHealer:
         )
         return record
 
+    def defer_auto_heal(self, seconds: float = 12.0) -> None:
+        """Pause automatic healing briefly after manual chaos so users can observe the fault."""
+        self._grace_until = max(self._grace_until, time.time() + max(0.0, seconds))
+
+    def clear_grace(self) -> None:
+        self._grace_until = 0.0
+
     def evaluate_and_heal(self, telemetry_snapshot: dict[str, Any]) -> dict[str, Any] | None:
         """Evaluate live telemetry and trigger healing if thresholds are breached."""
         if not self.enabled:
             return None
 
         now = time.time()
+        if now < self._grace_until:
+            return None
         if now - self._last_heal_ts < self._cooldown_s:
             return None
 
@@ -323,12 +357,25 @@ class AutonomousHealer:
             except Exception:
                 pass
 
+        nodes = telemetry_snapshot.get("nodes", []) or []
+        ready_pod_counts = [
+            len(n.get("pods", []))
+            for n in nodes
+            if n.get("schedulable", True) and n.get("status") != "Cordoned"
+        ]
+        severe_imbalance = (
+            len(ready_pod_counts) >= 2
+            and min(ready_pod_counts) == 0
+            and max(ready_pod_counts) >= 4
+        )
+
         needs_heal = (
             risk_pct >= 55.0
             or active_nodes < total_nodes
             or avail_pct < 95.0
             or compute_replicas <= 1
             or ledger_corrupted
+            or severe_imbalance
         )
         if not needs_heal:
             return None
@@ -339,7 +386,11 @@ class AutonomousHealer:
             else (
                 "node_failure"
                 if active_nodes < total_nodes
-                else f"high_collapse_risk ({risk_pct:.1f}%)"
+                else (
+                    "low_node_utilization_imbalance"
+                    if severe_imbalance and risk_pct < 55.0
+                    else f"high_collapse_risk ({risk_pct:.1f}%)"
+                )
             )
         )
         return self.execute_recovery(reason=reason, telemetry_snapshot=telemetry_snapshot)
