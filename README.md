@@ -8,8 +8,8 @@
 
 **Project OMEGA** is a 100% **$0 local-first autonomous cloud platform** built for Apple Silicon (Colima + 4-node Kind Kubernetes cluster) that unifies four research-grade cloud paradigms into a single live, Apple-inspired light-mode glassmorphic Mission Control plane powered by [`open-motion`](https://github.com/Yuan-ManX/open-motion) UI primitives:
 
-1. **PHOENIX (Autonomous Self-Healing & Chaos)** — PyTorch failure-collapse predictor (MPS/CPU) + contextual bandit RL healer that detects node/pod degradation, injects controlled faults, and autonomously drains, reschedules, scales, or rolls back workloads.
-2. **ORACLE (Predictive Digital Twin)** — SimPy discrete-event replica of the live Kubernetes topology that simulates 100 → 100,000 RPS traffic spikes and node failures *before* touching production, forecasting p95 latency, queue depth, and SLA breaches.
+1. **PHOENIX (Autonomous Self-Healing, Chaos & Descheduler)** — PyTorch failure-collapse predictor (MPS/CPU) + contextual bandit RL healer + PDB-safe `LowNodeUtilization` Descheduler that detects node/pod degradation, injects controlled faults (node drain, pod crash, CPU spike, DB corruption), and autonomously drains, reschedules, rebalances, scales, or rolls back workloads.
+2. **ORACLE (Predictive Digital Twin & Auto-Predict)** — SimPy discrete-event replica of the live Kubernetes topology with PyTorch-powered **Auto-Predict Highest-Risk Failure** (projecting per-node CPU/RAM/latency risk at your chosen Target RPS) and counterfactual 100 → 100,000 RPS spike forecasting *before* touching production.
 3. **MORPHEUS (Self-Evolving Architecture)** — DEAP genetic algorithm that treats cluster configurations (`worker_replicas`, `ledger_replicas`, `cpu_limit_m`, `mem_limit_mb`, `hpa_cpu_target`) as chromosomes, evolves them inside ORACLE's Digital Twin, and deploys the winning topology to live Kubernetes.
 4. **CHRONOS (Time-Traveling Cloud)** — Atomic snapshots of Kubernetes manifests + PostgreSQL `omega_ledger` state + SHA-256 integrity checksums stored in MinIO S3 (with local fallback), supporting visual timeline scrubbing, state diffing, and point-in-time restoration.
 
@@ -158,18 +158,17 @@ cd frontend && npm run build
 
 1. **Baseline & Live Topology (0:00 – 0:45)**
    - Open `http://localhost:5173` (`OMEGA // Autonomous Cloud`).
-   - Point out the top KPI bar (`100%` Service Availability, `3 / 3` Active Nodes, live p95 latency, PyTorch device badge `MPS` / `CPU`) and the 3-node Kubernetes map (`omega-worker-1`, `omega-worker-2`, `omega-worker-3`) with live pods.
+   - Point out the top KPI bar (`~100%` Service Availability, `3 / 3` Active Nodes, live p95 latency, PyTorch device badge `MPS` / `CPU`) and the 3-node Kubernetes map (`omega-cluster-worker`, `worker2`, `worker3`). Hover any pod pill to show its frosted-glass live telemetry popover (full name, IP, age, CPU/RAM usage & limits, restarts).
    - Mention that CHRONOS automatically captured a `"Baseline Healthy"` snapshot on startup.
 
-2. **PHOENIX — Kill a Live Worker Node & Self-Heal (0:45 – 1:45)**
-   - Open the **PHOENIX** tab and enable **Autonomous Healing** (or leave off first to show the risk spike).
-   - Click **Kill Worker Node** (`omega-worker-2`). Watch `omega-worker-2` flip to `Cordoned/Degraded`, pods drain to healthy nodes, and PyTorch Collapse Risk spike in real time.
-   - Click **Execute Autonomous Recovery** (or watch the RL healer trigger automatically): the node is uncordoned/rebalanced and availability returns to `100%` while the Event Terminal streams `[PHOENIX]` actions.
+2. **PHOENIX — Kill a Live Worker Node, Deschedule & Self-Heal (0:45 – 1:45)**
+   - Open the **PHOENIX** tab.
+   - Click **Kill Worker Node** (`omega-cluster-worker2`). Watch it flip to `Cordoned`, pods drain to healthy nodes, and PyTorch Collapse Risk spike in real time.
+   - Click **Execute Autonomous Recovery** (or watch the RL healer trigger after the 12s observation window): the node is uncordoned, the **LowNodeUtilization Descheduler** safely rebalances excess pods onto the recovered node, and availability returns to `~100%`.
 
-3. **ORACLE — Forecast a 50,000 RPS Traffic Spike (1:45 – 2:45)**
-   - Open the **ORACLE** tab.
-   - Drag the **Target RPS** slider to `50,000 RPS` and check `omega-worker-3` as a simulated failure.
-   - Click **Run Digital Twin Simulation**. Show the SimPy predicted vs. baseline latency curve, the flagged bottleneck node, SLA breach warning, and recommended replica/CPU spec.
+3. **ORACLE — Auto-Predict & Forecast a 50,000 RPS Traffic Spike (1:45 – 2:45)**
+   - Open the **ORACLE** tab, drag **Target Ingress Load** to `50,000 RPS`, and click **Auto-Predict Highest-Risk Failure** (scores every live node at `50,000 RPS` with PyTorch, flags the most vulnerable node automatically, and runs the SimPy failover simulation).
+   - Show the predicted vs. baseline latency curve, bottleneck node, SLA breach warning, and side-by-side **Current → Recommended** specification.
    - Click **Apply Recommended Scaling** to proactively scale Kubernetes before the traffic hits.
 
 4. **MORPHEUS — Evolve Optimal Architecture via Genetic Algorithm (2:45 – 3:45)**
