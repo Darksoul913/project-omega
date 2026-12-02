@@ -75,10 +75,10 @@ export const omegaApi = {
       method: "POST",
       body: JSON.stringify({ target_rps, failed_nodes }),
     }),
-  autoPredict: () =>
+  autoPredict: (target_rps) =>
     apiRequest("/api/oracle/auto-predict", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(target_rps ? { target_rps } : {}),
     }),
   applyRecommendation: (spec) =>
     apiRequest("/api/oracle/apply-recommendation", {

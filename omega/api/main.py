@@ -396,9 +396,11 @@ async def oracle_simulate(req: OracleSimulateRequest) -> dict[str, Any]:
 
 
 @app.post("/api/oracle/auto-predict")
-async def oracle_auto_predict() -> dict[str, Any]:
+async def oracle_auto_predict(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     rt = _get_runtime()
-    result = await asyncio.to_thread(rt.oracle.auto_predict, rt.predictor, 25000)
+    surge_rps = int((payload or {}).get("target_rps") or 25000)
+    surge_rps = max(100, min(100000, surge_rps))
+    result = await asyncio.to_thread(rt.oracle.auto_predict, rt.predictor, surge_rps)
     rt.latest_oracle = result
     return result
 

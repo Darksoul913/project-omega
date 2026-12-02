@@ -74,9 +74,8 @@ export default function OraclePanel({ telemetry, onApplied }) {
     setAutoPredicting(true);
     setFeedback(null);
     try {
-      const data = await omegaApi.autoPredict();
+      const data = await omegaApi.autoPredict(Number(targetRps));
       setResult(data);
-      if (data?.target_rps) setTargetRps(Number(data.target_rps));
       if (Array.isArray(data?.failed_nodes)) setFailedNodes(data.failed_nodes);
       const predicted = data?.auto_prediction?.predicted_failing_node;
       if (predicted) {
