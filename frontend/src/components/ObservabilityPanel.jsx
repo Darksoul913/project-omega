@@ -88,12 +88,13 @@ export default function ObservabilityPanel() {
           </MagneticButton>
         </div>
 
-        <div className="relative bg-[#F5F5F7] h-[520px]">
+        <div className="relative bg-[#F5F5F7] h-[980px] md:h-[700px]">
           <iframe
             key={iframeKey}
             src={`${GRAFANA_URL}/d/omega-telemetry/project-omega-autonomous-cloud-telemetry?orgId=1&kiosk&theme=light&refresh=5s`}
             title="OMEGA Grafana Dashboard"
-            className="w-full h-full border-0"
+            scrolling="no"
+            className="w-full h-full border-0 block"
           />
         </div>
       </GlassSpotlightCard>
